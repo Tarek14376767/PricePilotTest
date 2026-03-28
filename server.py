@@ -1,45 +1,32 @@
 #!/usr/bin/env python3
 """
-PricePilot Pro — Backend Server
-Hosts on Railway, talks to Shopify API, solves CORS completely.
+PricePilot Pro — Backend Server v2
+Parallel price updates, instant response on traffic changes.
 """
 
-import json, time, math, random, threading, queue, os
+import json, time, math, random, threading, os
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.request import urlopen, Request
 from urllib.error import URLError, HTTPError
+from concurrent.futures import ThreadPoolExecutor
 import urllib.parse
 
 PORT = int(os.environ.get('PORT', 8888))
-RATE = 0.6  # seconds between Shopify API calls
 
-# ── IN-MEMORY STORE ──
-# Each connected store gets its own session
-sessions = {}  # token -> session data
+sessions = {}
 sessions_lock = threading.Lock()
 
 def make_session(store, token):
     return {
-        "store": store,
-        "token": token,
-        "visitors": 90,
-        "history": [90] * 30,
-        "engine_on": True,
-        "paused": False,
-        "manual": False,
-        "manual_val": 90,
-        "scenario": None,
-        "scenario_step": 0,
-        "decisions": 0,
-        "uplift": 0,
-        "products": [],
-        "active_tiers": {},
-        "original_prices": {},
-        "log": [],
-        "tick": 0,
-        "price_queue": queue.Queue(),
-        "api_running": False,
-        "pending": {},
+        "store": store, "token": token,
+        "visitors": 90, "history": [90]*30,
+        "engine_on": True, "paused": False,
+        "manual": False, "manual_val": 90,
+        "scenario": None, "scenario_step": 0,
+        "decisions": 0, "uplift": 0,
+        "products": [], "active_tiers": {}, "original_prices": {},
+        "log": [], "tick": 0, "running": True,
+        "executor": ThreadPoolExecutor(max_workers=5),
     }
 
 SCENARIOS = {
@@ -50,70 +37,54 @@ SCENARIOS = {
 }
 
 # ── SHOPIFY API ──
-def shopify_get(store, token, endpoint):
+def shopify_request(store, token, method, endpoint, data=None):
     url = f"https://{store}/admin/api/2023-10/{endpoint}"
     headers = {"X-Shopify-Access-Token": token, "Content-Type": "application/json"}
-    req = Request(url, headers=headers, method="GET")
+    body = json.dumps(data).encode() if data else None
+    req = Request(url, data=body, headers=headers, method=method)
     try:
         with urlopen(req, timeout=15) as r:
             return json.loads(r.read().decode())
     except Exception as e:
         return None
 
-def shopify_put(store, token, endpoint, data):
-    url = f"https://{store}/admin/api/2023-10/{endpoint}"
-    headers = {"X-Shopify-Access-Token": token, "Content-Type": "application/json"}
-    req = Request(url, data=json.dumps(data).encode(), headers=headers, method="PUT")
-    try:
-        with urlopen(req, timeout=15) as r:
-            return json.loads(r.read().decode())
-    except Exception as e:
-        return None
+def update_variant_price(store, token, variant_id, sale_price, compare_price):
+    """Update a single variant price — runs in thread pool."""
+    payload = {"variant": {
+        "id": variant_id,
+        "price": f"{sale_price:.2f}",
+        "compare_at_price": f"{compare_price:.2f}" if compare_price else None
+    }}
+    return shopify_request(store, token, "PUT", f"variants/{variant_id}.json", payload)
 
-# ── PRICE WORKER ──
-def price_worker(sess):
-    while True:
+def apply_prices_parallel(sess, changes):
+    """Apply multiple price changes in parallel using thread pool."""
+    store, token = sess["store"], sess["token"]
+    futures = []
+    for variant_id, sale_price, compare_price, label in changes:
+        future = sess["executor"].submit(update_variant_price, store, token, variant_id, sale_price, compare_price)
+        futures.append((future, label, sale_price, compare_price))
+    
+    # Wait for all and log results
+    for future, label, sale_price, compare_price in futures:
         try:
-            task = sess["price_queue"].get(timeout=5)
-            if task is None: break
-            vid, sale_p, comp_p, label = task
-            payload = {"variant": {"id": vid, "price": f"{sale_p:.2f}",
-                       "compare_at_price": f"{comp_p:.2f}" if comp_p else None}}
-            result = shopify_put(sess["store"], sess["token"], f"variants/{vid}.json", payload)
+            result = future.result(timeout=15)
             if result:
-                add_log(sess, f"  ✓ {label} → ${sale_p:.2f}" + (f" (Sale badge)" if comp_p else ""), "green")
-            else:
-                add_log(sess, f"  ✗ Failed: {label}", "red")
-            # Remove from pending
-            sess["pending"].pop(vid, None)
-            sess["price_queue"].task_done()
-            time.sleep(RATE)
-        except queue.Empty:
-            continue
-
-def queue_price(sess, vid, sale_p, comp_p, label):
-    sess["pending"][vid] = (vid, sale_p, comp_p, label)
-    # Drain existing queue and rebuild with latest values
-    # (simple approach: just put latest on queue, worker uses it)
-    sess["price_queue"].put((vid, sale_p, comp_p, label))
-
-def clear_product_queue(sess, prod):
-    # Mark variants as having newer instructions
-    # New queue items will overwrite via pending dict
-    for v in prod["variants"]:
-        sess["pending"].pop(v["id"], None)
+                add_log(sess, f"  ✓ {label} → ${sale_price:.2f}" + (" (Sale badge)" if compare_price else ""), "green")
+        except Exception as e:
+            add_log(sess, f"  ✗ Failed: {label}", "red")
 
 # ── LOGGING ──
 def add_log(sess, msg, color="gray"):
     entry = {"time": time.strftime("%H:%M:%S"), "msg": msg, "color": color}
     sess["log"].insert(0, entry)
     if len(sess["log"]) > 100: sess["log"].pop()
-    print(f"[{sess['store']}][{entry['time']}] {msg}")
+    print(f"[{sess['store']}] {msg}")
 
 # ── PRODUCTS ──
 def fetch_products(sess):
     add_log(sess, "Fetching products from Shopify...", "blue")
-    result = shopify_get(sess["store"], sess["token"], "products.json?limit=20&fields=id,title,variants")
+    result = shopify_request(sess["store"], sess["token"], "GET", "products.json?limit=20&fields=id,title,variants")
     if not result:
         add_log(sess, "Could not fetch products. Check token scopes.", "red")
         return []
@@ -159,40 +130,56 @@ def compute_tier(prod, visitors):
         if visitors <= t["threshold"]: active = i
     return active
 
-def apply_tier(sess, prod, tier_idx):
-    tiers = get_sorted_tiers(prod)
-    if tier_idx < 0 or tier_idx >= len(tiers):
-        return restore_prices(sess, prod)
-    disc = tiers[tier_idx]["discount"] / 100
-    for v in prod["variants"]:
-        orig = sess["original_prices"].get(prod["id"], {}).get(v["id"], v["price"])
-        sale_p = round(orig * (1 - disc), 2)
-        queue_price(sess, v["id"], sale_p, orig, prod["name"])
-
-def restore_prices(sess, prod):
-    for v in prod["variants"]:
-        orig = sess["original_prices"].get(prod["id"], {}).get(v["id"], v["price"])
-        queue_price(sess, v["id"], orig, None, f"{prod['name']} (restore)")
-
 def ai_decide(sess):
     if not sess["engine_on"]: return
     visitors = sess["visitors"]
+    
+    # Collect all changes needed
+    to_discount = []  # (prod, tier_idx)
+    to_restore = []   # prod
+
     for prod in sess["products"]:
         new_tier = compute_tier(prod, visitors)
         old_tier = sess["active_tiers"].get(prod["id"], -1)
         if new_tier == old_tier: continue
         sess["active_tiers"][prod["id"]] = new_tier
-        tiers = get_sorted_tiers(prod)
         if new_tier == -1:
-            restore_prices(sess, prod)
-            add_log(sess, f"↑ {prod['icon']} {prod['name']} — Sale removed (visitors: {visitors})", "blue")
+            to_restore.append(prod)
         else:
-            t = tiers[new_tier]
-            new_p = round(prod["price"] * (1 - t["discount"]/100), 2)
-            apply_tier(sess, prod, new_tier)
-            add_log(sess, f"▼ {prod['icon']} {prod['name']} — Tier {new_tier+1}: -{t['discount']}% → ${new_p} · Sale badge ON (visitors: {visitors})", "amber")
-            sess["decisions"] += 1
-            sess["uplift"] = min(99, sess["uplift"] + 2)
+            to_discount.append((prod, new_tier))
+
+    if not to_discount and not to_restore:
+        return
+
+    # Build all price changes
+    changes = []
+
+    for prod, tier_idx in to_discount:
+        tiers = get_sorted_tiers(prod)
+        tier = tiers[tier_idx]
+        disc = tier["discount"] / 100
+        for v in prod["variants"]:
+            orig = sess["original_prices"].get(prod["id"], {}).get(v["id"], v["price"])
+            sale_p = round(orig * (1 - disc), 2)
+            changes.append((v["id"], sale_p, orig, prod["name"]))
+        new_p = round(prod["price"] * (1 - disc), 2)
+        add_log(sess, f"▼ {prod['icon']} {prod['name']} — Tier {tier_idx+1}: -{tier['discount']}% → ${new_p:.2f} · Sale badge ON (visitors: {visitors})", "amber")
+        sess["decisions"] += 1
+        sess["uplift"] = min(99, sess["uplift"] + 2)
+
+    for prod in to_restore:
+        for v in prod["variants"]:
+            orig = sess["original_prices"].get(prod["id"], {}).get(v["id"], v["price"])
+            changes.append((v["id"], orig, None, f"{prod['name']} (restore)"))
+        add_log(sess, f"↑ {prod['icon']} {prod['name']} — Sale removed (visitors: {visitors})", "blue")
+
+    # Apply ALL changes in parallel at once
+    if changes:
+        threading.Thread(
+            target=apply_prices_parallel,
+            args=(sess, changes),
+            daemon=True
+        ).start()
 
 def next_visitors(sess):
     if sess["manual"]: return sess["manual_val"]
@@ -212,11 +199,7 @@ def engine_loop(sess):
     if not sess["products"]:
         add_log(sess, "No products found. Check API token scopes.", "red")
     else:
-        add_log(sess, f"Engine ready — {len(sess['products'])} products monitored", "green")
-    
-    # Start price worker
-    t = threading.Thread(target=price_worker, args=(sess,), daemon=True)
-    t.start()
+        add_log(sess, f"Engine ready — {len(sess['products'])} products · parallel price updates enabled", "green")
 
     while sess.get("running", True):
         if not sess["paused"]:
@@ -261,11 +244,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
-
         if path == "/health":
             self.send_json({"status": "ok", "sessions": len(sessions)})
             return
-
         if path == "/state":
             sess = self.get_session()
             if not sess:
@@ -289,9 +270,9 @@ class Handler(BaseHTTPRequestHandler):
                 "decisions": sess["decisions"], "uplift": sess["uplift"],
                 "products": products_out, "log": sess["log"][:50],
                 "scenario": sess["scenario"], "manual": sess["manual"],
+                "manual_val": sess.get("manual_val", 80),
             })
             return
-
         self.send_json({"status": "PricePilot Pro running"})
 
     def do_POST(self):
@@ -300,41 +281,24 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
 
         if path == "/connect":
-            store = body.get("store", "").strip().lower()
-            token = body.get("token", "").strip()
-            store = store.replace("https://", "").replace("http://", "").rstrip("/")
-
+            store = body.get("store","").strip().lower().replace("https://","").replace("http://","").rstrip("/")
+            token = body.get("token","").strip()
             if not store or not token:
                 self.send_json({"error": "Missing store or token"}, 400)
                 return
-
-            # Test connection
-            result = shopify_get(store, token, "shop.json")
+            result = shopify_request(store, token, "GET", "shop.json")
             if not result or not result.get("shop"):
                 self.send_json({"error": "Could not connect to Shopify. Check your store URL and token."}, 401)
                 return
-
-            # Create session
             session_id = f"{store}_{int(time.time())}"
             sess = make_session(store, token)
             sess["shop_name"] = result["shop"].get("name", store)
-            sess["running"] = True
-
             with sessions_lock:
                 sessions[session_id] = sess
-
-            # Start engine in background
-            t = threading.Thread(target=engine_loop, args=(sess,), daemon=True)
-            t.start()
-
-            self.send_json({
-                "session_id": session_id,
-                "shop_name": sess["shop_name"],
-                "store": store,
-            })
+            threading.Thread(target=engine_loop, args=(sess,), daemon=True).start()
+            self.send_json({"session_id": session_id, "shop_name": sess["shop_name"], "store": store})
             return
 
-        # All other endpoints need a session
         sess = self.get_session()
         if not sess:
             self.send_json({"error": "No session"}, 401)
@@ -345,12 +309,10 @@ class Handler(BaseHTTPRequestHandler):
             sess["manual_val"] = int(body.get("visitors", 80))
             sess["scenario"] = None
             add_log(sess, f"Manual: {sess['manual_val']} visitors", "amber")
-
         elif path == "/auto":
             sess["manual"] = False
             sess["scenario"] = None
             add_log(sess, "Auto mode", "blue")
-
         elif path == "/scenario":
             name = body.get("name")
             if name in SCENARIOS:
@@ -358,21 +320,24 @@ class Handler(BaseHTTPRequestHandler):
                 sess["scenario_step"] = 0
                 sess["manual"] = False
                 add_log(sess, f"Scenario: {name}", "amber")
-
         elif path == "/engine":
             sess["engine_on"] = body.get("on", True)
             if not sess["engine_on"]:
+                # Restore all prices in parallel immediately
+                changes = []
                 for p in sess["products"]:
                     if sess["active_tiers"].get(p["id"], -1) >= 0:
-                        restore_prices(sess, p)
+                        for v in p["variants"]:
+                            orig = sess["original_prices"].get(p["id"],{}).get(v["id"], v["price"])
+                            changes.append((v["id"], orig, None, p["name"]))
                         sess["active_tiers"][p["id"]] = -1
-                add_log(sess, "Engine OFF — restoring prices", "red")
+                if changes:
+                    threading.Thread(target=apply_prices_parallel, args=(sess, changes), daemon=True).start()
+                add_log(sess, "Engine OFF — restoring all prices", "red")
             else:
                 add_log(sess, "Engine ON", "green")
-
         elif path == "/pause":
             sess["paused"] = body.get("paused", False)
-
         elif path == "/update_tiers":
             pid = body.get("product_id")
             for p in sess["products"]:
@@ -380,7 +345,6 @@ class Handler(BaseHTTPRequestHandler):
                     p["tiers"] = body.get("tiers", [])
                     add_log(sess, f"Tiers updated: {p['name']}", "blue")
                     break
-
         elif path == "/toggle_eligible":
             pid = body.get("product_id")
             val = body.get("eligible", True)
@@ -388,28 +352,31 @@ class Handler(BaseHTTPRequestHandler):
                 if p["id"] == pid:
                     p["eligible"] = val
                     if not val and sess["active_tiers"].get(pid, -1) >= 0:
-                        restore_prices(sess, p)
+                        changes = []
+                        for v in p["variants"]:
+                            orig = sess["original_prices"].get(pid,{}).get(v["id"], v["price"])
+                            changes.append((v["id"], orig, None, p["name"]))
+                        if changes:
+                            threading.Thread(target=apply_prices_parallel, args=(sess, changes), daemon=True).start()
                         sess["active_tiers"][pid] = -1
                     add_log(sess, f"{p['name']} {'enabled' if val else 'disabled'}", "blue")
                     break
-
         elif path == "/disconnect":
             sess["running"] = False
             session_id = body.get("session_id")
             if session_id:
                 with sessions_lock:
                     sessions.pop(session_id, None)
-            add_log(sess, "Disconnected", "blue")
 
         self.send_json({"ok": True})
 
 if __name__ == "__main__":
-    print("=" * 50)
-    print("  PricePilot Pro — Backend Server")
+    print("="*50)
+    print("  PricePilot Pro v2 — Parallel Price Updates")
     print(f"  Port: {PORT}")
-    print("=" * 50)
+    print("="*50)
     server = HTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"  Server running on port {PORT}\n")
+    print(f"  Running on port {PORT}\n")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
